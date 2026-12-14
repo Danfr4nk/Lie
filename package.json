@@ -1,11 +1,12 @@
 {
   "name": "cueframe",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "node --test src/face-tracking.test.js"
   },
   "repository": {
     "type": "git",

@@ -9,6 +9,7 @@ import {
 } from 'lucide';
 import { scanVideo } from './analysis.js';
 import { analyzeReview, audioCue, cues, quietIntervals } from './clusters.js';
+import { subjectFrames, visibleFace } from './face-tracking.js';
 import { reviewDialogs, reviewToolbar, reviewPanel } from './review-view.js';
 import { drawCrop, drawSource, drawTracks, spark } from './graphics.js';
 import { answerGap, parseTranscript } from './transcript.js';
@@ -67,8 +68,8 @@ document.querySelector('#app').innerHTML = `
             </div>
           </div>
           <div class="view crop">
-            <div class="view-heading"><span><b class="dot mint"></b> Face close-up</span><div class="view-controls"><button id="exit-focus" class="mesh-toggle" hidden>Exit close-up</button><button id="mesh" class="mesh-toggle" aria-pressed="true" title="Toggle face mesh">${icon('scan-face')} Mesh</button></div></div>
-            <div class="video-frame crop-frame"><canvas id="crop-overlay" aria-label="Tracked face close-up"></canvas><div id="focus-caption" class="caption" hidden></div><span id="tracking" class="tracking"><b class="dot mint"></b><span>Looking for face</span></span></div>
+            <div class="view-heading"><span><b class="dot mint"></b> Face close-up</span><div class="view-controls"><select id="subject" class="subject-select" aria-label="Face to analyze" title="Choose the face to analyze" hidden></select><button id="exit-focus" class="mesh-toggle" hidden>Exit close-up</button><button id="mesh" class="mesh-toggle" aria-pressed="true" title="Toggle face mesh">${icon('scan-face')} Mesh</button></div></div>
+            <div class="video-frame crop-frame"><canvas id="crop-overlay" aria-label="Tracked face close-up"></canvas><span id="crop-empty" class="crop-empty" hidden>Face not tracked here</span><div id="focus-caption" class="caption" hidden></div><span id="tracking" class="tracking"><b class="dot mint"></b><span>Looking for face</span></span></div>
           </div>
         </div>
         <div class="transport">
@@ -155,8 +156,9 @@ document.querySelector('#app').innerHTML = `
 <dialog id="about">
   <div class="dialog-head"><div class="head-label">${icon('circle-help')}<h2>How Cueframe works</h2></div><button id="close-help" class="icon-btn" aria-label="Close">${icon('x')}</button></div>
   <div class="dialog-content">
-    <p>Cueframe samples frames from your video, follows one face, and maps changes in head orientation, eye closure, brow lift, and jaw opening. The audio tracks show sound level, frequency content, estimated pitch, and intervals below −42 dBFS.</p>
-    <p>A cluster marks nearby peaks above the reference thresholds. Use Cluster settings to choose a reference, adjust sensitivity, or exclude audio peaks. Tracking quality depends on lighting, camera angle, and having one clearly visible face.</p>
+    <p>Cueframe tracks up to three visible faces per sampled frame and analyzes the face you select. Face numbers follow a person’s position within a shot. The face menu shows time ranges when a clip contains multiple tracks.</p>
+    <p>Face cues cover head movement, eye closure, brow lift, jaw opening, smiles, and lip pressing. Tracking gaps are left out of the facial measurements. A one-sample gap can be bridged in the preview and is labeled there.</p>
+    <p>A cluster marks nearby peaks above the reference thresholds. Use Cluster settings to choose a reference, adjust sensitivity, or exclude audio peaks. Tracking quality depends on lighting, camera angle, and face size.</p>
     <p>Import a timed VTT or SRT transcript to see captions and fillers. The answer gap estimates the time between a caption ending in a question mark and the next caption. VTT speaker tags can distinguish turns.</p>
     <p>Ordinary speech, editing, and camera movement can all produce clusters. Body language alone can’t establish deception. Files are processed in this browser.</p>
     <p class="credit">Sample video adapted from <a href="https://github.com/KwaiVGI/LivePortrait" target="_blank" rel="noreferrer">LivePortrait</a>.</p>
@@ -187,6 +189,7 @@ let reviewIn = null, reviewOut = null, looping = false;
 let selectedCluster = null, activeCluster = null;
 let notes = [], noteKey = '', noteDraft;
 let playbackFrame, rangeAnchor = null;
+let framesWithFaces = new Map(), selectedFace = null;
 
 function timecode(seconds, precision = true) {
   const cs = Math.floor(Math.max(0, seconds) * 100 + 0.0001);
@@ -514,7 +517,7 @@ function drawReadout(t, frame, audio) {
   for (const cue of cues) {
     const value = frame?.[cue.key];
     $(`metric-${cue.key}`).textContent = value == null ? '—' : value.toFixed(2);
-    spark($(`spark-${cue.key}`), report?.faces.filter((_, i) => i % stride === 0).map(f => f[cue.key] ?? 0) ?? [], cue.color, 1, ratio);
+    spark($(`spark-${cue.key}`), report?.faces.filter((_, i) => i % stride === 0).map(f => f[cue.key]) ?? [], cue.color, 1, ratio);
   }
   $('metric-level').textContent = audio ? `${audio.db} dB` : '—';
   $('metric-pitch').textContent = audio?.pitch ? `${audio.pitch} Hz` : '—';
@@ -524,7 +527,7 @@ function drawReadout(t, frame, audio) {
   const audioStride = Math.max(1, Math.floor(audioSamples.length / 140));
   const chartAudio = audioSamples.filter((_, i) => i % audioStride === 0);
   spark($('spark-level'), chartAudio.map(s => s.db + 80), '#75bff2', 80, ratio);
-  spark($('spark-pitch'), chartAudio.map(s => s.pitch), '#8badfa', 420, ratio);
+  spark($('spark-pitch'), chartAudio.map(s => s.pitch || null), '#8badfa', 420, ratio);
 }
 
 function paint() {
@@ -532,7 +535,10 @@ function paint() {
   const duration = Number.isFinite(video.duration) ? video.duration : (report?.duration ?? 0);
   const ratio = duration ? Math.min(1, t / duration) : 0;
   const center = report ? Math.min(report.faces.length - 1, Math.round(t / report.step)) : -1;
-  const frame = report?.faces[center];
+  const face = report ? visibleFace(report.faces, t, report.step) : null;
+  const frame = face?.frame;
+  const mesh = face?.mesh;
+  const others = (framesWithFaces.get(center) ?? []).filter(({ id }) => id !== selectedFace?.id);
   const audio = report?.audio?.samples[Math.min(report.audio.samples.length - 1, Math.floor(t / report.audio.step))];
   const spoken = captions.findLast(cue => cue.start <= t && cue.end > t);
   const gap = answerGap(captions, t);
@@ -548,10 +554,12 @@ function paint() {
   $('scrub').value = Math.round(ratio * 1000);
   $('scrub').style.setProperty('--position', (ratio * 100) + '%');
   $('playhead').style.left = (ratio * 100) + '%';
-  drawSource(sourceOverlay, video, meshOn ? frame?.mesh : null);
-  drawCrop(cropOverlay, video, frame?.mesh, meshOn);
-  $('tracking').querySelector('span').textContent = frame?.mesh ? `${frame.mesh.length / 2} landmarks` : isLoading ? 'Analysis in progress' : 'Face unavailable';
-  $('tracking').classList.toggle('no-face', !frame?.mesh);
+  drawSource(sourceOverlay, video, meshOn ? mesh : null, selectedFace?.id, meshOn ? others : [], face?.estimated);
+  drawCrop(cropOverlay, video, mesh, meshOn);
+  $('crop-empty').hidden = isLoading || !!mesh;
+  $('tracking').querySelector('span').textContent = face?.estimated ? 'Interpolated preview'
+    : mesh ? `${mesh.length / 2} landmarks` : isLoading ? 'Analysis in progress' : 'Tracking gap';
+  $('tracking').classList.toggle('no-face', !mesh || !!face?.estimated);
   drawReadout(t, frame, audio);
 }
 
@@ -581,19 +589,54 @@ function refreshReview() {
   paint();
 }
 
+function setFace(track, refresh = true) {
+  selectedFace = track ?? null;
+  if (report.faceTracks) {
+    report.faces = subjectFrames(track, report.frameCount, report.step);
+    report.coverage = track?.coverage ?? 0;
+  }
+  $('coverage').textContent = `${Math.round(report.coverage * 100)}% TRACKED`;
+  $('coverage').title = 'Share of sampled frames with usable measurements for this face';
+  if (track) $('subject').value = String(track.id);
+  if (refresh) {
+    reference = null;
+    selectedCluster = null;
+    video.pause();
+    looping = false;
+    refreshReview();
+    if (track && !report.faces[Math.min(report.faces.length - 1, Math.round(video.currentTime / report.step))]?.mesh) {
+      seek(track.start);
+    }
+  }
+}
+
 function installReport(next, demo = false) {
   report = next;
+  const tracks = next.faceTracks ?? [];
+  $('subject').replaceChildren();
+  framesWithFaces.clear();
+  for (const track of tracks) {
+    const option = document.createElement('option');
+    option.value = track.id;
+    option.textContent = `Face ${track.id} · ${timecode(track.start, false)}–${timecode(Math.min(next.duration, track.end), false)}`;
+    $('subject').append(option);
+    for (const frame of track.frames) {
+      if (!framesWithFaces.has(frame.index)) framesWithFaces.set(frame.index, []);
+      framesWithFaces.get(frame.index).push({ id: track.id, mesh: frame.mesh });
+    }
+  }
+  $('subject').hidden = tracks.length < 2;
+  setFace(tracks[0], false);
   isLoading = false;
   $('export').disabled = false;
   for (const id of ['cluster-settings', 'mark-in', 'mark-out', 'add-note']) $(id).disabled = false;
-  $('coverage').textContent = `${Math.round(next.coverage * 100)}% TRACKED`;
-  $('coverage').title = 'Share of sampled frames with face landmarks';
   $('session-label').textContent = demo ? 'SAMPLE SESSION' : 'ANALYZED';
   $('session-label').classList.remove('working');
   $('resolution').textContent = `${next.width} × ${next.height}`;
   $('file-meta').textContent = `${sourceName}  ·  ${timecode(next.duration)}`;
   refreshReview();
   if (demo && next.clusters.length) selectCluster(next.clusters.find(cluster => cluster.start > next.duration * 0.3) ?? next.clusters[0]);
+  else if (selectedFace?.start) seek(selectedFace.start);
 }
 
 async function load(source, file) {
@@ -611,6 +654,10 @@ async function load(source, file) {
   $('export').disabled = true;
   for (const id of ['cluster-settings', 'mark-in', 'mark-out', 'add-note']) $(id).disabled = true;
   $('coverage').textContent = '';
+  $('subject').hidden = true;
+  $('subject').replaceChildren();
+  selectedFace = null;
+  framesWithFaces.clear();
   $('resolution').textContent = '—';
   $('session-label').textContent = 'LOADING…';
   $('session-label').classList.add('working');
@@ -668,6 +715,10 @@ $('close-help').onclick = () => $('about').close();
 $('about').addEventListener('click', e => { if (e.target === $('about')) $('about').close(); });
 for (const button of document.querySelectorAll('.cancel-dialog')) button.onclick = () => button.closest('dialog').close();
 $('show-signals').onclick = () => setInspectorReview(false);
+$('subject').onchange = () => {
+  const track = report?.faceTracks.find(face => String(face.id) === $('subject').value);
+  if (track && track !== selectedFace) setFace(track);
+};
 $('show-review').onclick = () => {
   if (activeCluster) selectedCluster = activeCluster;
   setInspectorReview(true);
@@ -827,6 +878,7 @@ $('export').onclick = () => {
   if (!report) return;
   const summary = {
     schemaVersion: 2, source: sourceName, durationSeconds: report.duration, sampleIntervalSeconds: report.step, faceTrackingCoverage: report.coverage,
+    faceTrack: selectedFace ? { id: selectedFace.id, startSeconds: selectedFace.start, endSeconds: Math.min(report.duration, selectedFace.end) } : null,
     methodology: 'Clusters identify overlapping observable cue peaks for review. Body language alone cannot establish deception.',
     settings: { sensitivity, includeAudio, reference, statistics: report.stats },
     notes,

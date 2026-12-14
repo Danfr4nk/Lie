@@ -311,3 +311,15 @@ dialog::backdrop { background: #07080bbb; }
 #reference-detail, #note-time { margin: 9px 0; font-size: 11px; color: #d9c6fd; }
 #note-text { display: block; width: 100%; margin-top: 5px; resize: vertical; }
 .dialog-actions { margin-top: 12px; display: flex; justify-content: flex-end; }
+.subject-select {
+  max-width: 132px; height: 21px; padding: 0 3px; border: 1px solid #435951; border-radius: 4px;
+  background: #232f32; color: #b7edda; font: 9px var(--mono);
+}
+.crop-empty {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  color: #8f97aa; font-size: 11px; width: 90%; text-align: center; pointer-events: none;
+}
+@media (max-width: 520px) {
+  .subject-select { max-width: 68px; }
+  .crop .view-heading:has(.subject-select:not([hidden])) > span:first-child { font-size: 0; }
+}

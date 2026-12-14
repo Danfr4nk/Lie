@@ -62,6 +62,8 @@ export function analyzeReview(report, reference = null, sensitivity = 'balanced'
   stats.pitch = { median: pitch.length >= 5 ? Math.round(quantile(pitch.map(s => s.pitch), 0.5)) : null, samples: pitch.length };
 
   peaks.sort((a, b) => a.time - b.time);
+  const gapsAt = [0];
+  for (const frame of report.faces) gapsAt.push(gapsAt.at(-1) + (frame.mesh ? 0 : 1));
   const window = Math.min(1.1, Math.max(0.7, report.step * 1.2));
   const candidates = [];
   for (let i = 0; i < peaks.length; i++) {
@@ -74,6 +76,9 @@ export function analyzeReview(report, reference = null, sensitivity = 'balanced'
     if (strongest.size < profile.minimum || ![...strongest.keys()].some(key => key !== 'audio')) continue;
     const members = [...strongest.values()].sort((a, b) => a.time - b.time);
     const start = members[0].time, peakEnd = members.at(-1).time;
+    const firstSample = Math.min(report.faces.length - 1, Math.round(start / report.step));
+    const lastSample = Math.min(report.faces.length - 1, Math.round(peakEnd / report.step));
+    if (gapsAt[lastSample + 1] !== gapsAt[firstSample]) continue;
     const end = round(Math.min(report.duration, Math.max(start + 0.24, peakEnd)));
     const strength = members.reduce((sum, member) => sum + Math.min(7, member.contrast), 0);
     candidates.push({ start, end, strength, members });

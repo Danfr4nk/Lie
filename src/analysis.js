@@ -5,7 +5,8 @@ import simdBinary from '../node_modules/@mediapipe/tasks-vision/wasm/vision_wasm
 import plainLoader from '../node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_nosimd_internal.js?url';
 import plainBinary from '../node_modules/@mediapipe/tasks-vision/wasm/vision_wasm_nosimd_internal.wasm?url';
 
-import { analyzeReview, quietThreshold } from './clusters.js';
+import { quietThreshold } from './clusters.js';
+import { FaceTracks, isHardCut, readFaces } from './face-tracking.js';
 export { cues } from './clusters.js';
 
 export const edges = Array.from(new Map(FaceLandmarker.FACE_LANDMARKS_TESSELATION.map(({ start, end }) =>
@@ -13,27 +14,6 @@ export const edges = Array.from(new Map(FaceLandmarker.FACE_LANDMARKS_TESSELATIO
 
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 const round = (n) => Math.round(n * 1000) / 1000;
-
-function extractFace(result, time, previous) {
-  const points = result.faceLandmarks[0];
-  if (!points) return { time };
-  const blends = Object.fromEntries(result.faceBlendshapes[0]?.categories.map(({ categoryName, score }) => [categoryName, score]) ?? []);
-  const left = points[33], right = points[263], nose = points[1];
-  const span = Math.hypot(right.x - left.x, right.y - left.y);
-  const orientation = [(nose.x - (left.x + right.x) / 2) / span, (nose.y - (left.y + right.y) / 2) / span, Math.atan2(right.y - left.y, right.x - left.x)];
-  const change = previous?.orientation ? orientation.map((x, i) => x - previous.orientation[i]) : [0, 0, 0];
-  change[2] = Math.atan2(Math.sin(change[2]), Math.cos(change[2]));
-  const head = Math.hypot(...change) * 0.5 / Math.max(0.125, time - (previous?.time ?? time));
-  const mesh = points.flatMap(({ x, y }) => [Math.round(x * 1000), Math.round(y * 1000)]);
-  return {
-    time, mesh, orientation, head: round(clamp(head, 0, 1)),
-    blink: round(((blends.eyeBlinkLeft ?? 0) + (blends.eyeBlinkRight ?? 0)) / 2),
-    brow: round(blends.browInnerUp ?? 0),
-    mouth: round(blends.jawOpen ?? 0),
-    smile: round(((blends.mouthSmileLeft ?? 0) + (blends.mouthSmileRight ?? 0)) / 2),
-    press: round(((blends.mouthPressLeft ?? 0) + (blends.mouthPressRight ?? 0)) / 2),
-  };
-}
 
 function awaitMedia(video, type, timeout = 10000) {
   return new Promise((resolve, reject) => {
@@ -143,15 +123,21 @@ export async function scanVideo(src, bytes, onProgress = () => {}, signal) {
       wasmBinaryPath: simd ? simdBinary : plainBinary,
     }, {
       baseOptions: { modelAssetPath: model, delegate: 'CPU' },
-      runningMode: 'VIDEO', outputFaceBlendshapes: true, numFaces: 1,
+      runningMode: 'VIDEO', outputFaceBlendshapes: true, numFaces: 3,
+      minFaceDetectionConfidence: 0.55, minFacePresenceConfidence: 0.58, minTrackingConfidence: 0.54,
     });
-    const step = Math.max(0.125, duration / 1800);
-    const faces = [], thumbnails = [];
+    const step = Math.max(0.1, duration / 2000);
+    const thumbnails = [];
+    const subjects = new FaceTracks(step, video.videoWidth / video.videoHeight);
+    const scene = document.createElement('canvas');
+    scene.width = 16; scene.height = 12;
+    const sceneCtx = scene.getContext('2d', { willReadFrequently: true });
+    let previousScene;
     const thumb = document.createElement('canvas');
     thumb.width = 144; thumb.height = 81;
     const ctx = thumb.getContext('2d');
     const scanFrame = document.createElement('canvas');
-    const size = Math.min(1, 512 / Math.max(video.videoWidth, video.videoHeight));
+    const size = Math.min(1, 896 / Math.max(video.videoWidth, video.videoHeight));
     scanFrame.width = Math.round(video.videoWidth * size);
     scanFrame.height = Math.round(video.videoHeight * size);
     const scanCtx = scanFrame.getContext('2d');
@@ -166,7 +152,12 @@ export async function scanVideo(src, bytes, onProgress = () => {}, signal) {
         await ready;
       }
       scanCtx.drawImage(video, 0, 0, scanFrame.width, scanFrame.height);
-      faces.push(extractFace(tracker.detectForVideo(scanFrame, time * 1000), time, faces.at(-1)));
+      sceneCtx.drawImage(scanFrame, 0, 0, scene.width, scene.height);
+      const scenePixels = sceneCtx.getImageData(0, 0, scene.width, scene.height).data;
+      const cut = isHardCut(previousScene, scenePixels);
+      const result = tracker.detectForVideo(scanFrame, time * 1000);
+      subjects.add(readFaces(result, scanFrame.width, scanFrame.height), i, time, cut);
+      previousScene = scenePixels;
       if (i % thumbStep === 0) {
         const scale = Math.max(thumb.width / video.videoWidth, thumb.height / video.videoHeight);
         const w = video.videoWidth * scale, h = video.videoHeight * scale;
@@ -176,9 +167,8 @@ export async function scanVideo(src, bytes, onProgress = () => {}, signal) {
       if (i % 4 === 0) onProgress((i + 1) / count);
     }
     const audio = await audioPromise;
-    const coverage = faces.filter(frame => frame.mesh).length / faces.length;
-    const measurements = { duration, width: video.videoWidth, height: video.videoHeight, faces, audio, coverage, step, thumbnails };
-    return { ...measurements, ...analyzeReview(measurements) };
+    return { duration, width: video.videoWidth, height: video.videoHeight, frameCount: count,
+      faceTracks: subjects.finish(count), audio, step, thumbnails };
   } finally {
     tracker?.close();
     video.removeAttribute('src');
